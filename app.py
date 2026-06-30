@@ -99,13 +99,18 @@ async def generate_async(llm, prompt, stop_tokens=None, max_tokens=None):
         stop=stop_tokens or ["</s>"],
     )
 
+    def f():
+        r = llm(prompt, **kwargs)
+        return r["choices"][0]["text"]
+
+    # Retry empty generations a bounded number of times instead of looping
+    # forever (which would hang the request and tie up the worker).
+    max_retries = int(os.getenv("GENERATE_MAX_RETRIES", 3))
     response = ""
-    while not response:
-        def f():
-            r = llm(prompt, **kwargs)
-            return r["choices"][0]["text"]
-        response = await loop.run_in_executor(None, f)
-        response = response.strip()
+    for _ in range(max_retries):
+        response = (await loop.run_in_executor(None, f)).strip()
+        if response:
+            break
     print(response)
     return response
 
