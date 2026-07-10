@@ -77,3 +77,4 @@ Generation params all read from env per-request inside `generate_async`, not at 
 - `entrypoint.sh` deletes everything in `/app` except `venv`/`models`/`assets` then rsyncs from `/mnt/src`.
 - Empty `HMAC_SECRET` disables auth — logs a startup warning but does not block. `.env` ships empty (dev default).
 - Debug `print()`s replaced by `logging` (`LOG_LEVEL` env).
+- `.dockerignore` excludes `.env`/`models/`/`.git` from the build context — Dockerfile builder stage does `COPY . ./`, so without it secrets and model weights get baked into image layers.
