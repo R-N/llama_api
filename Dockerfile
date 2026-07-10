@@ -19,7 +19,7 @@ RUN sed -i 's/\r$//' /app/setup.sh /app/entrypoint.sh
 RUN dos2unix /app/setup.sh /app/entrypoint.sh
 RUN chmod +x /app/setup.sh /app/entrypoint.sh
 
-RUN sh setup.sh
+# deps already installed above into /venv; setup.sh kept for manual/local use
 
 # === Final stage ===
 FROM python:3.11-slim
