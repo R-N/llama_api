@@ -3,6 +3,8 @@ import hmac
 import hashlib
 import asyncio
 import logging
+import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -43,7 +45,7 @@ if not HMAC_SECRET and not HMAC_SECRET_FILE.exists():
 PROMPT_BUILDER = PromptBuilder(role=ROLE_FILE)
 
 # Per-model locks: llama-cpp is not safe for concurrent calls on one context.
-_model_locks: dict[str, asyncio.Lock] = {}
+_model_locks: dict[str, threading.Lock] = {}
 _load_lock = asyncio.Lock()
 
 
@@ -57,6 +59,7 @@ class PromptRequest(BaseModel):
     chat_history: Optional[list[ChatEntry]] = None
     article: Optional[str] = None
     evidence_id: Optional[str] = Field(default=None, max_length=256)
+    diagnostics: bool = False
 
 
 def verify_hmac(request: Request):
@@ -132,7 +135,7 @@ def completion_limit(requested):
     return max(1, min(limit, MAX_TOKENS_LIMIT))
 
 
-async def generate_async(llm, model_path, prompt, stop_tokens=None, max_tokens=None):
+async def generate_async(llm, model_path, prompt, stop_tokens=None, max_tokens=None, diagnostics=False):
     loop = asyncio.get_running_loop()
 
     stop_tokens = (
@@ -150,19 +153,57 @@ async def generate_async(llm, model_path, prompt, stop_tokens=None, max_tokens=N
         stop=stop_tokens or ["</s>"],
     )
 
-    def run():
-        r = llm(prompt, **kwargs)
-        return r["choices"][0]["text"].strip()
+    # The lock is held by the worker, not the request: cancellation cannot release
+    # it while the native inference is still running.
+    lock = _model_locks.setdefault(model_path, threading.Lock())
+    cancelled = threading.Event()
+    queued_at = time.perf_counter()
 
-    lock = _model_locks.setdefault(model_path, asyncio.Lock())
-    response = ""
-    async with lock:  # one inference at a time per model context
-        for attempt in range(MAX_GEN_RETRIES):
-            response = await loop.run_in_executor(None, run)
-            if response:
-                break
-            logger.warning("Empty generation (attempt %d)", attempt + 1)
-    return response
+    def run():
+        with lock:
+            if cancelled.is_set():
+                return None
+            started = time.perf_counter()
+            queue_ms = (started - queued_at) * 1000
+            first_token_ms = None
+            output = ""
+            finish_reason = None
+            for attempt in range(MAX_GEN_RETRIES):
+                finish_reason = None
+                attempt_started = time.perf_counter()
+                if diagnostics:
+                    chunks = []
+                    first_token_ms = None
+                    for chunk in llm(prompt, stream=True, **kwargs):
+                        choice = chunk["choices"][0]
+                        text = choice["text"]
+                        if text and first_token_ms is None:
+                            first_token_ms = (time.perf_counter() - attempt_started) * 1000
+                        chunks.append(text)
+                        if choice.get("finish_reason") is not None:
+                            finish_reason = choice["finish_reason"]
+                    output = "".join(chunks)
+                else:
+                    result = llm(prompt, **kwargs)
+                    choice = result["choices"][0]
+                    output = choice["text"]
+                    finish_reason = choice.get("finish_reason")
+                if output.strip():
+                    break
+                logger.warning("Empty generation (attempt %d)", attempt + 1)
+            inference_ms = (time.perf_counter() - started) * 1000
+            metrics = {"queue_ms": queue_ms, "inference_ms": inference_ms}
+            if first_token_ms is not None:
+                metrics["first_token_ms"] = first_token_ms
+            if diagnostics:
+                metrics["output_tokens"] = len(llm.tokenize(output.encode("utf-8"), add_bos=False, special=True))
+            return output.strip(), finish_reason, metrics
+
+    try:
+        return await loop.run_in_executor(None, run)
+    except asyncio.CancelledError:
+        cancelled.set()
+        raise
 
 
 @app.middleware("http")
@@ -190,6 +231,8 @@ async def generate(request: Request, payload: PromptRequest, _=Depends(verify_hm
         raise HTTPException(status_code=500, detail="Model load failed")
 
     prompt = payload.prompt
+    history_rows = 0
+    article_trimmed = False
     max_tokens = completion_limit(payload.max_tokens)
     if not prompt:
         builder = PromptBuilder(payload.role) if payload.role else PROMPT_BUILDER
@@ -211,8 +254,15 @@ async def generate(request: Request, payload: PromptRequest, _=Depends(verify_hm
                 payload.evidence_id, len(prompt), budget, history_rows, article_trimmed,
             )
 
+    prompt_tokens = (
+        len(prompt) if not isinstance(prompt, str)
+        else len(llm.tokenize(prompt.encode("utf-8"), special=True))
+    ) if payload.diagnostics else None
+
     try:
-        output = await generate_async(llm, model_path, prompt, payload.stop_tokens, max_tokens)
+        output, finish_reason, metrics = await generate_async(
+            llm, model_path, prompt, payload.stop_tokens, max_tokens, payload.diagnostics
+        )
     except Exception:
         logger.exception("Generation failed")
         raise HTTPException(status_code=500, detail="Generation failed")
@@ -220,7 +270,17 @@ async def generate(request: Request, payload: PromptRequest, _=Depends(verify_hm
     if not output:
         raise HTTPException(status_code=502, detail=f"Model returned an empty reply {MAX_GEN_RETRIES} times")
 
-    return JSONResponse({"response": output.strip()})
+    result = {"response": output, "finish_reason": finish_reason}
+    if payload.diagnostics:
+        result["diagnostics"] = {
+            "model": os.path.basename(model_path),
+            "prompt_tokens": prompt_tokens,
+            "history_rows": history_rows,
+            "article_trimmed": article_trimmed,
+            "finish_reason": finish_reason,
+            **metrics,
+        }
+    return JSONResponse(result)
 
 
 if __name__ == "__main__":

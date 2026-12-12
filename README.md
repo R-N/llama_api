@@ -90,8 +90,11 @@ All fields optional. If `prompt` is omitted, the service builds one from `role` 
 | `chat_history` | object[] | Entries with `senderId` (truthy = user) and `message` |
 | `article` | string | Reference text injected into the system prompt |
 | `evidence_id` | string | Optional source ID for prompt-budget logs; not sent to the model |
+| `diagnostics` | boolean | Include generation diagnostics; defaults to false |
 
-**Response:** `{"response": "<generated text>"}`
+**Response:** `{"response": "<generated text>", "finish_reason": "stop"}`. The finish reason may also be `length` or null.
+
+With `diagnostics: true`, the response additionally includes `diagnostics`: `model`, `prompt_tokens`, `output_tokens`, `history_rows`, `article_trimmed`, `queue_ms`, `inference_ms`, optional `first_token_ms`, and `finish_reason`. Queue time includes waiting for a worker and the model lock; inference time includes empty-output retries. First-token time measures the first emitted text of the successful attempt. Output tokens count the emitted text with the model tokenizer, excluding suppressed stop tokens. Raw prompts bypass history and article fitting, so report zero history rows and no article trimming.
 
 Example:
 
