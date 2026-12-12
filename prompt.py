@@ -65,8 +65,8 @@ class PromptBuilder:
         return messages
 
     def get_qwen_prompt(self, article=None, chat_history=None):
-        article = article or self.article
-        chat_history = chat_history or self.chat_history
+        article = self.article if article is None else article
+        chat_history = self.chat_history if chat_history is None else chat_history
 
         history = []
         for entry in chat_history:
@@ -84,6 +84,61 @@ class PromptBuilder:
             "\n".join(history),
             "<|im_start|>assistant",
         ])
+
+    def fit_qwen_prompt(self, tokenize, budget, *, article=None, chat_history=None):
+        """Keep role and latest question, then article, then as much recent history as fits."""
+        article = (article if article is not None else self.article).strip()
+        history = chat_history if chat_history is not None else self.chat_history
+
+        def encode(excerpt, rows):
+            # Explicit values, including an empty excerpt or history, must not fall back.
+            prompt = self.get_qwen_prompt(article=excerpt, chat_history=rows)
+            return tokenize(prompt)
+
+        full = encode(article, history)
+        if len(full) <= budget:
+            return full, len(history), False
+
+        # When trimming, don't strand the latest user question behind a trailing assistant turn.
+        end = next((i for i in range(len(history), 0, -1) if _entry_fields(history[i - 1])[0]), len(history))
+        start = max(0, end - 1)
+        latest = history[start:end]
+        minimum = encode("", latest)
+        if len(minimum) > budget:
+            raise ValueError("Role and latest message exceed the prompt budget")
+
+        tokens = encode(article, latest)
+        if len(tokens) > budget:
+            # ponytail: keep a prefix of long articles; use passage retrieval if eval shows tail misses.
+            low, high = 0, len(article)
+            tokens = minimum
+            excerpt = ""
+            while high - low > 1:
+                mid = (low + high) // 2
+                candidate = article[:mid].rstrip()
+                encoded = encode(candidate, latest)
+                if len(encoded) <= budget:
+                    low, excerpt, tokens = mid, candidate, encoded
+                else:
+                    high = mid
+            if not excerpt:
+                raise ValueError("No article evidence fits the prompt budget")
+        else:
+            excerpt = article
+
+        while start > 0:
+            # Keep complete turns: do not prepend a reply without its question.
+            previous = start - 1
+            if not _entry_fields(history[previous])[0]:
+                while previous >= 0 and not _entry_fields(history[previous])[0]:
+                    previous -= 1
+                if previous < 0:
+                    break
+            encoded = encode(excerpt, history[previous:end])
+            if len(encoded) > budget:
+                break
+            start, tokens = previous, encoded
+        return tokens, end - start, excerpt != article
 
     def get_plain_prompt(self, article=None, chat_history=None):
         article = article or self.article

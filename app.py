@@ -4,6 +4,7 @@ import hashlib
 import asyncio
 import logging
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Request, HTTPException, Depends
@@ -29,14 +30,15 @@ DEFAULT_MODEL_NAME = os.getenv(
 )
 DEFAULT_CHAT_FORMAT = os.getenv("CHAT_FORMAT") or None
 HMAC_SECRET = os.getenv("HMAC_SECRET") or ""
+HMAC_SECRET_FILE = Path(os.getenv("HELPDESK_LLM_SECRET_FILE") or "/var/lib/helpdesk-llm/hmac-secret")
 ROLE_FILE = os.getenv("ROLE_FILE", "./assets/roles/reply.txt")
 
 MODEL_CACHE_SIZE = int(os.getenv("MODEL_CACHE_SIZE", 2))
 MAX_GEN_RETRIES = int(os.getenv("MAX_GEN_RETRIES", 3))
 MAX_TOKENS_LIMIT = int(os.getenv("MAX_TOKENS_LIMIT", 4096))
 
-if not HMAC_SECRET:
-    logger.warning("HMAC_SECRET is empty — running WITHOUT authentication.")
+if not HMAC_SECRET and not HMAC_SECRET_FILE.exists():
+    logger.warning("No HMAC secret configured — running WITHOUT authentication.")
 
 PROMPT_BUILDER = PromptBuilder(role=ROLE_FILE)
 
@@ -54,10 +56,19 @@ class PromptRequest(BaseModel):
     role: Optional[str] = None
     chat_history: Optional[list[ChatEntry]] = None
     article: Optional[str] = None
+    evidence_id: Optional[str] = Field(default=None, max_length=256)
 
 
 def verify_hmac(request: Request):
-    if not HMAC_SECRET:
+    try:
+        secret = HMAC_SECRET_FILE.read_text(encoding="utf-8")
+        if not secret:
+            raise HTTPException(status_code=503, detail="HMAC secret file is empty")
+    except FileNotFoundError:
+        secret = HMAC_SECRET
+    except (OSError, UnicodeError) as exc:
+        raise HTTPException(status_code=503, detail="HMAC secret unavailable") from exc
+    if not secret:
         return
     client_sig = request.headers.get("X-HMAC-SIGNATURE")
     if not client_sig:
@@ -68,10 +79,10 @@ def verify_hmac(request: Request):
         raise HTTPException(status_code=400, detail="Request body unavailable")
 
     sig = hmac.new(
-        HMAC_SECRET.encode(), msg=body, digestmod=hashlib.sha256
+        secret.encode(), msg=body, digestmod=hashlib.sha256
     ).hexdigest()
 
-    if not hmac.compare_digest(sig, client_sig):
+    if not hmac.compare_digest(sig.encode(), client_sig.encode()):
         raise HTTPException(status_code=403, detail="Invalid HMAC signature")
 
 
@@ -116,6 +127,11 @@ def parse_stop_tokens(raw_value: str) -> list[str]:
     return [t.strip() for t in raw_value.split(",") if t.strip()]
 
 
+def completion_limit(requested):
+    limit = requested if requested is not None else int(os.getenv("MAX_TOKENS", 512))
+    return max(1, min(limit, MAX_TOKENS_LIMIT))
+
+
 async def generate_async(llm, model_path, prompt, stop_tokens=None, max_tokens=None):
     loop = asyncio.get_running_loop()
 
@@ -123,14 +139,8 @@ async def generate_async(llm, model_path, prompt, stop_tokens=None, max_tokens=N
         stop_tokens if stop_tokens is not None
         else parse_stop_tokens(os.getenv("STOP_TOKENS", ""))
     )
-    max_tokens = (
-        max_tokens if max_tokens is not None
-        else int(os.getenv("MAX_TOKENS", 512))
-    )
-    max_tokens = max(1, min(max_tokens, MAX_TOKENS_LIMIT))
-
     kwargs = dict(
-        max_tokens=max_tokens,
+        max_tokens=completion_limit(max_tokens),
         temperature=float(os.getenv("TEMPERATURE", 0.8)),
         top_k=int(os.getenv("TOP_K", 40)),
         top_p=float(os.getenv("TOP_P", 0.95)),
@@ -180,16 +190,29 @@ async def generate(request: Request, payload: PromptRequest, _=Depends(verify_hm
         raise HTTPException(status_code=500, detail="Model load failed")
 
     prompt = payload.prompt
+    max_tokens = completion_limit(payload.max_tokens)
     if not prompt:
         builder = PromptBuilder(payload.role) if payload.role else PROMPT_BUILDER
-        prompt = builder.get_qwen_prompt(
-            article=payload.article, chat_history=payload.chat_history
-        )
+        context_size = llm.n_ctx()
+        max_tokens = min(max_tokens, max(1, context_size // 2))
+        budget = context_size - max_tokens
+        try:
+            prompt, history_rows, article_trimmed = builder.fit_qwen_prompt(
+                lambda text: llm.tokenize(text.encode("utf-8"), special=True),
+                budget,
+                article=payload.article,
+                chat_history=payload.chat_history,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if payload.evidence_id is not None:
+            logger.info(
+                "KB prompt evidence_id=%r prompt_tokens=%d prompt_budget=%d history_rows=%d article_trimmed=%s",
+                payload.evidence_id, len(prompt), budget, history_rows, article_trimmed,
+            )
 
     try:
-        output = await generate_async(
-            llm, model_path, prompt, payload.stop_tokens, payload.max_tokens
-        )
+        output = await generate_async(llm, model_path, prompt, payload.stop_tokens, max_tokens)
     except Exception:
         logger.exception("Generation failed")
         raise HTTPException(status_code=500, detail="Generation failed")

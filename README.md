@@ -77,7 +77,7 @@ Liveness probe. Returns `{"status": "ok"}`.
 
 ### `POST /generate`
 
-All fields optional. If `prompt` is omitted, it is built from `role` + `article` + `chat_history`.
+All fields optional. If `prompt` is omitted, the service builds one from `role` + `article` + `chat_history`. It reserves generation space (up to half the context window), keeps the latest user message, and drops older turns or clips an oversized article to fit. It returns `422` if the role, latest message, and any required article evidence cannot fit.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -89,6 +89,7 @@ All fields optional. If `prompt` is omitted, it is built from `role` + `article`
 | `role` | string | System role — file path or literal text |
 | `chat_history` | object[] | Entries with `senderId` (truthy = user) and `message` |
 | `article` | string | Reference text injected into the system prompt |
+| `evidence_id` | string | Optional source ID for prompt-budget logs; not sent to the model |
 
 **Response:** `{"response": "<generated text>"}`
 
