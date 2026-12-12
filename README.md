@@ -5,7 +5,7 @@ A small [FastAPI](https://fastapi.tiangolo.com/) service that serves text genera
 ## Features
 
 - Local inference — no external API, runs any `.gguf` model.
-- Model caching — up to 4 loaded models kept hot (`lru_cache`).
+- Model caching — two loaded models kept hot by default (`MODEL_CACHE_SIZE`).
 - Optional HMAC-SHA256 request signing.
 - Built-in prompt builder (ChatML / Qwen, plain, message-list formats) with role + article + chat-history support.
 - Generation parameters configurable via environment, overridable per request.
@@ -66,9 +66,11 @@ uvicorn app:app --host 0.0.0.0 --port 8000
 
 Server listens on `http://0.0.0.0:8000`.
 
-> With empty `HMAC_SECRET`, auth is disabled (a warning is logged). Set a secret for production.
+> Set a signing secret for production. With no secret file and no `HMAC_SECRET`, generation runs without authentication.
 
 ## API
+
+In Compose, use `http://localhost:8000` for replies or `http://localhost:8002` for queries. Both expose Swagger UI at `/docs`, ReDoc at `/redoc`, and the OpenAPI schema at `/openapi.json`.
 
 ### `GET /health`
 
@@ -106,14 +108,19 @@ curl -X POST http://localhost:8000/generate \
 
 ### HMAC authentication
 
-When `HMAC_SECRET` is set, every request must include an `X-HMAC-SIGNATURE` header equal to the hex HMAC-SHA256 of the **raw request body**:
+`POST /generate` requires an `X-HMAC-SIGNATURE` header when signing is configured. Use the **hex** HMAC-SHA256 of the exact request body. The saved secret file takes precedence over `HMAC_SECRET` (`LLM_HMAC_SECRET` in Compose). `/health` and the documentation routes do not require a signature.
+
+Generation errors include `400` for an invalid model name, `401` for a missing signature, `403` for a bad signature, `404` for a missing model, `422` for invalid input or an over-budget prompt, `500` for a load or inference failure, `502` when all generation attempts return empty, and `503` for an unavailable or empty secret file.
+
+Set `HMAC_SECRET` in your shell to the effective secret before running:
 
 ```bash
+BODY='{"prompt":"Halo, apa kabar?","max_tokens":32,"diagnostics":true}'
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$HMAC_SECRET" | awk '{print $2}')
 curl -X POST http://localhost:8000/generate \
   -H "Content-Type: application/json" \
   -H "X-HMAC-SIGNATURE: $SIG" \
-  -d "$BODY"
+  --data-binary "$BODY"
 ```
 
 ## Docker
