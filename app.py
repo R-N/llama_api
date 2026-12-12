@@ -112,6 +112,8 @@ async def generate_async(llm, prompt, stop_tokens=None, max_tokens=None):
         if response:
             break
     print(response)
+    if not response:  # an empty reply is a failure: the bot's error path sends its fallback instead of a blank message
+        raise HTTPException(status_code=502, detail=f"model returned an empty reply {max_retries} times")
     return response
 
 @app.middleware("http")
