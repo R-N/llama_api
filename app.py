@@ -19,6 +19,8 @@ from prompt import PromptBuilder, ChatEntry
 
 load_dotenv()
 
+import model_hub  # noqa: E402 - reads MODEL_HUB_* from .env
+
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("llama_api")
 
@@ -212,6 +214,12 @@ async def cache_body(request: Request, call_next):
     return await call_next(request)
 
 
+@app.on_event("startup")
+def start_model_hub():
+    # A model disabled in Model Hub leaves memory: drop the loaded models, the enabled ones reload on use.
+    model_hub.start(MODEL_DIR, _load_model_cached.cache_clear)
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -219,7 +227,9 @@ async def health():
 
 @app.post("/generate")
 async def generate(request: Request, payload: PromptRequest, _=Depends(verify_hmac)):
-    model_path = resolve_model_path(payload.model or DEFAULT_MODEL_NAME)
+    model_path = resolve_model_path(model_hub.file_for(payload.model or DEFAULT_MODEL_NAME))
+    if refusal := model_hub.refusal(os.path.basename(model_path)):
+        raise HTTPException(status_code=403, detail=refusal)
     chat_format = payload.chat_format or DEFAULT_CHAT_FORMAT
 
     try:

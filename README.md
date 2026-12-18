@@ -53,8 +53,23 @@ N_CTX=4096
 | `REPEAT_PENALTY` | `1.1` | |
 | `FREQUENCY_PENALTY` | `0.0` | |
 | `PRESENCE_PENALTY` | `0.0` | |
+| `MODEL_HUB_URL` | _(empty)_ | Model Hub base URL; when set, the Hub decides which models are served (see below) |
+| `MODEL_HUB_TOKEN` | _(empty)_ | Model Hub operator token |
+| `MODEL_HUB_PREFIX` | `helpdesk-llm-` | Hub model IDs this service manages |
+| `MODEL_HUB_SYNC_S` | `300` | Seconds between catalog refreshes |
+| `HF_ENDPOINT` | `https://huggingface.co` | Where enabled models are downloaded from |
 
-> Note: model files are **not** included in the repo — drop your `.gguf` into `LLAMA_MODEL_DIR`.
+> Note: model files are **not** included in the repo — drop your `.gguf` into `LLAMA_MODEL_DIR`, or let Model Hub manage them.
+
+### Model Hub
+
+With `MODEL_HUB_URL` set, Model Hub manages the models: its `integrations/helpdesk.toml` catalog lists each GGUF (`kind = "llm"`, ID starting with `MODEL_HUB_PREFIX`, `metadata` with `file`, `repo`, `size`, `sha256`). Every `MODEL_HUB_SYNC_S` seconds the service reads the catalog and:
+
+- serves only models whose mode is **Local**; other requests get `403`;
+- downloads a Local model missing from `LLAMA_MODEL_DIR` from Hugging Face, verifying its size and SHA-256 (a lock file keeps services sharing the directory from fetching it twice);
+- unloads its cached models when one is turned off.
+
+Requests may name a model by file or by its Hub `key`. The last catalog is saved as `LLAMA_MODEL_DIR/.model-hub.json` and used while the Hub is unreachable; with no saved catalog, nothing is served until the Hub answers. Turning a model off does not delete its file.
 
 ## Run
 

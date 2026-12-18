@@ -42,6 +42,8 @@ Also: `GET /health` liveness endpoint.
 
 - **`prompt.py`** — `PromptBuilder` + `ChatEntry` (pydantic: `senderId`, `message`). Builds prompt when request has no `prompt` field. `role` arg is a file path OR literal string (file reads cached via `lru_cache`). Three formats: `get_qwen_prompt` (ChatML `<|im_start|>` — the one `/generate` uses), `get_chatml_prompt` (message dict list), `get_plain_prompt` (Indonesian labels). Chat entries accessed via `_entry_fields` (accepts `ChatEntry` or dict; `senderId` truthy = `user`). Prompt text is `dedent`ed — no source-indentation leaking into tokens.
 
+- **`model_hub.py`** — optional Model Hub client (`MODEL_HUB_URL`). Startup thread refreshes the Hub catalog every `MODEL_HUB_SYNC_S`, keeps `helpdesk-llm-*` `kind=llm` entries, downloads Local ones from Hugging Face (size + SHA-256 checked, `flock` per file), clears the model cache when one is turned off. `/generate` maps a Hub `key` to its file and returns 403 for a model the Hub does not enable. Unset URL = old behaviour.
+
 - **`assets/roles/`** — `reply.txt` (default role, set via `ROLE_FILE`), `query.txt`. System-prompt text, Bahasa Indonesia.
 
 ## Config (env vars / `.env`)
