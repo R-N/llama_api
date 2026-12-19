@@ -33,7 +33,7 @@ Three Python files, no package structure:
 - **`app.py`** — FastAPI app. Endpoint flow:
   1. `cache_body` middleware stashes raw request body in `request.scope["_cached_body"]` so HMAC can verify it (FastAPI consumes the body otherwise).
   2. `verify_hmac` dependency — if `HMAC_SECRET` set, requires `X-HMAC-SIGNATURE` header = HMAC-SHA256 of raw body. **No-op when secret empty** (logs a warning at startup, does not block).
-  3. `resolve_model_path` — `os.path.basename` + `commonpath` check confines the requested model to `MODEL_DIR` (blocks `../` traversal).
+  3. `resolve_model_path` — `os.path.basename` + `commonpath` check confines the requested model to `MODEL_DIR` (blocks `../` traversal); searches weights-store subdirectories by filename and rejects symlinks or ambiguous names.
   4. `load_model` — async wrapper over `@lru_cache(MODEL_CACHE_SIZE)`, guarded by `_load_lock` so concurrent first-time requests don't double-load.
   5. `generate_async` — runs blocking `llm()` in executor, serialized per model via `_model_locks` (llama-cpp not thread-safe per context). Retries empty output up to `MAX_GEN_RETRIES`. Clamps `max_tokens` to `MAX_TOKENS_LIMIT`.
   6. Returns `{"response": <text>}`. Errors log full detail, return generic messages (404 model / 500 generic).
@@ -42,7 +42,7 @@ Also: `GET /health` liveness endpoint.
 
 - **`prompt.py`** — `PromptBuilder` + `ChatEntry` (pydantic: `senderId`, `message`). Builds prompt when request has no `prompt` field. `role` arg is a file path OR literal string (file reads cached via `lru_cache`). Three formats: `get_qwen_prompt` (ChatML `<|im_start|>` — the one `/generate` uses), `get_chatml_prompt` (message dict list), `get_plain_prompt` (Indonesian labels). Chat entries accessed via `_entry_fields` (accepts `ChatEntry` or dict; `senderId` truthy = `user`). Prompt text is `dedent`ed — no source-indentation leaking into tokens.
 
-- **`model_hub.py`** — optional Model Hub client (`MODEL_HUB_URL`). Startup thread refreshes the Hub catalog every `MODEL_HUB_SYNC_S`, keeps `helpdesk-llm-*` `kind=llm` entries, downloads Local ones from Hugging Face (size + SHA-256 checked, `flock` per file), clears the model cache when one is turned off. `/generate` maps a Hub `key` to its file and returns 403 for a model the Hub does not enable. Unset URL = old behaviour.
+- **`model_hub.py`** — optional Model Hub client (`MODEL_HUB_URL`). Startup thread refreshes the Hub catalog every `MODEL_HUB_SYNC_S`, keeps `helpdesk-llm-*` `kind=llm` entries, saves the catalog to `MODEL_HUB_CACHE_FILE`, clears the model cache when one is turned off. Model files come from the Hub weights store mounted read-only at `LLAMA_MODEL_DIR` (no Hugging Face downloads). `/generate` maps a Hub `key` to its file and returns 403 for a model the Hub does not enable. Unset URL = old behaviour.
 
 - **`assets/roles/`** — `reply.txt` (default role, set via `ROLE_FILE`), `query.txt`. System-prompt text, Bahasa Indonesia.
 
@@ -74,7 +74,7 @@ Generation params all read from env per-request inside `generate_async`, not at 
 
 ## Gotchas
 
-- Models are **not** in the repo (`.gitignore`); mount/copy `.gguf` into `MODEL_DIR`.
+- Models are **not** in the repo (`.gitignore`); mount the Model Hub weights store at `MODEL_DIR`.
 - `setup.sh` / `entrypoint.sh` are CRLF-sensitive — Dockerfile runs `dos2unix`. Keep LF.
 - `entrypoint.sh` deletes everything in `/app` except `venv`/`models`/`assets` then rsyncs from `/mnt/src`.
 - Empty `HMAC_SECRET` disables auth — logs a startup warning but does not block. `.env` ships empty (dev default).

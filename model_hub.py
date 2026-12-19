@@ -1,19 +1,17 @@
-"""Model Hub (MODEL_HUB_URL) decides which GGUF models this service serves and fetches the enabled ones.
+"""Model Hub (MODEL_HUB_URL) decides which GGUF models this service serves.
 
-The Hub catalog lists each model as `kind = "llm"` with an ID starting `MODEL_HUB_PREFIX` and
-`metadata` {file, repo, size, sha256}. A model whose effective mode is `local` or `both` is
-served and, when missing from the model directory, downloaded from Hugging Face and verified.
-Without MODEL_HUB_URL every file in the model directory is served, as before.
+Model files live in the Hub weights store (`HUB_DATA/weights/<project>/<kind>/<id>`), mounted
+read-only at `LLAMA_MODEL_DIR`. The Hub catalog lists each model as `kind = "llm"` with an ID
+starting `MODEL_HUB_PREFIX` and `metadata` {file, ...}. A model whose effective mode is `local`
+or `both` is served. Without MODEL_HUB_URL every file in the model directory is served, as before.
 """
-import fcntl
-import hashlib
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 log = logging.getLogger("llama_api.model_hub")
@@ -22,8 +20,7 @@ URL = os.getenv("MODEL_HUB_URL", "").rstrip("/")
 TOKEN = os.getenv("MODEL_HUB_TOKEN", "")
 PREFIX = os.getenv("MODEL_HUB_PREFIX", "helpdesk-llm-")
 SYNC_S = int(os.getenv("MODEL_HUB_SYNC_S", 300))
-HF_ENDPOINT = os.getenv("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-SAVED = ".model-hub.json"
+CACHE_FILE = Path(os.getenv("MODEL_HUB_CACHE_FILE") or (Path(tempfile.gettempdir()) / "model-hub-catalog.json"))
 
 # {file: catalog entry}; None until the Hub (or the saved copy of its catalog) has answered.
 _models = None
@@ -43,6 +40,24 @@ def fetch():
     request = Request(URL + "/api/models", headers={"Authorization": f"Bearer {TOKEN}"})
     with urlopen(request, timeout=15) as response:
         return _select(json.load(response))
+
+
+def _save(models):
+    temp = None
+    try:
+        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=CACHE_FILE.parent,
+                                         prefix=".catalog-", delete=False) as handle:
+            json.dump(models, handle)
+            temp = Path(handle.name)
+        os.replace(temp, CACHE_FILE)
+    except OSError as exc:
+        log.warning("Cannot save Model Hub catalog: %s", exc)
+        if temp is not None:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
 
 
 def file_for(name):
@@ -67,41 +82,11 @@ def refusal(file):
     return None
 
 
-def download(model_dir, entry):
-    """Fetch one model to `model_dir`; a lock keeps services sharing the directory from fetching it twice."""
-    meta = entry["metadata"]
-    file, size, digest = meta["file"], meta.get("size"), meta.get("sha256")
-    if os.path.basename(file) != file or not meta.get("repo") or not size or not digest:
-        log.warning("Model Hub entry %s has no usable repo/file/size/sha256; not downloading", entry["id"])
-        return
-    path = Path(model_dir) / file
-    with open(path.with_name(f".{file}.lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists():
-            return
-        part = path.with_name(file + ".part")
-        url = f"{HF_ENDPOINT}/{quote(meta['repo'])}/resolve/main/{quote(file)}"
-        log.info("Downloading %s from %s", file, url)
-        h = hashlib.sha256()
-        # ponytail: no resume; an interrupted multi-GB fetch restarts. Add Range requests if that hurts.
-        with urlopen(url, timeout=60) as response, part.open("wb") as out:
-            while chunk := response.read(1 << 20):
-                h.update(chunk)
-                out.write(chunk)
-        if part.stat().st_size != size or h.hexdigest() != digest:
-            part.unlink()
-            raise ValueError(f"{file} does not match the size and SHA-256 in Model Hub")
-        os.replace(part, path)
-        log.info("Downloaded %s", file)
-
-
-def sync(model_dir, on_change):
-    """Refresh the catalog (falling back to the saved copy), call on_change when the enabled set changed, fetch what is missing."""
+def sync(on_change):
+    """Refresh the catalog (falling back to the saved copy); call on_change when the enabled set shrank."""
     global _models
-    saved = Path(model_dir) / SAVED
     try:
         models = fetch()
-        saved.write_text(json.dumps(models))
     except (OSError, ValueError, KeyError) as exc:
         with _lock:
             known = _models
@@ -109,32 +94,29 @@ def sync(model_dir, on_change):
             log.warning("Model Hub unreachable, keeping its last catalog: %s", exc)
             return
         try:
-            models = json.loads(saved.read_text())
+            models = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
             log.warning("Model Hub unreachable, using its saved catalog: %s", exc)
         except (OSError, ValueError):
             log.warning("Model Hub unreachable and no saved catalog; serving nothing: %s", exc)
             return
+    else:
+        _save(models)
     with _lock:
         before = {f for f, m in (_models or {}).items() if enabled(m)}
         _models = models
     now = {f for f, m in models.items() if enabled(m)}
     if before - now:
         on_change()
-    for file in sorted(now):
-        try:
-            download(model_dir, models[file])
-        except (OSError, ValueError) as exc:
-            log.warning("Cannot fetch %s: %s", file, exc)
 
 
-def start(model_dir, on_change):
+def start(on_change):
     if not URL:
         return
 
     def loop():
         while True:
             try:
-                sync(model_dir, on_change)
+                sync(on_change)
             except Exception:
                 log.exception("Model Hub sync failed")
             time.sleep(SYNC_S)

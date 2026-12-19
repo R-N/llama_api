@@ -57,19 +57,19 @@ N_CTX=4096
 | `MODEL_HUB_TOKEN` | _(empty)_ | Model Hub operator token |
 | `MODEL_HUB_PREFIX` | `helpdesk-llm-` | Hub model IDs this service manages |
 | `MODEL_HUB_SYNC_S` | `300` | Seconds between catalog refreshes |
-| `HF_ENDPOINT` | `https://huggingface.co` | Where enabled models are downloaded from |
+| `MODEL_HUB_CACHE_FILE` | `/tmp/model-hub-catalog.json` | Saved catalog used while the Hub is unreachable |
 
-> Note: model files are **not** included in the repo — drop your `.gguf` into `LLAMA_MODEL_DIR`, or let Model Hub manage them.
+> Note: model files are **not** included in the repo — put `.gguf` files in the Hub weights store (`HUB_DATA/weights/<project>/<kind>/<id>/`) mounted at `LLAMA_MODEL_DIR`, or place files directly under `LLAMA_MODEL_DIR`.
 
 ### Model Hub
 
-With `MODEL_HUB_URL` set, Model Hub manages the models: its `integrations/helpdesk.toml` catalog lists each GGUF (`kind = "llm"`, ID starting with `MODEL_HUB_PREFIX`, `metadata` with `file`, `repo`, `size`, `sha256`). Every `MODEL_HUB_SYNC_S` seconds the service reads the catalog and:
+With `MODEL_HUB_URL` set, Model Hub manages the models: its `integrations/helpdesk.toml` catalog lists each GGUF (`kind = "llm"`, ID starting with `MODEL_HUB_PREFIX`, `metadata` with `file`, `repo`, `size`, `sha256`). The files live in the Hub weights store under `HUB_DATA/weights/helpdesk/llm/<id>/`, mounted read-only at `LLAMA_MODEL_DIR`; model resolution accepts both flat files and weights-store subdirectories. Every `MODEL_HUB_SYNC_S` seconds the service reads the catalog and:
 
 - serves only models whose mode is **Local**; other requests get `403`;
-- downloads a Local model missing from `LLAMA_MODEL_DIR` from Hugging Face, verifying its size and SHA-256 (a lock file keeps services sharing the directory from fetching it twice);
+- resolves the Local model file by filename from the mounted weights store (no Hugging Face download);
 - unloads its cached models when one is turned off.
 
-Requests may name a model by file or by its Hub `key`. The last catalog is saved as `LLAMA_MODEL_DIR/.model-hub.json` and used while the Hub is unreachable; with no saved catalog, nothing is served until the Hub answers. Turning a model off does not delete its file.
+Requests may name a model by file or by its Hub `key`. The last catalog is saved as `MODEL_HUB_CACHE_FILE` and used while the Hub is unreachable; with no saved catalog, nothing is served until the Hub answers. Turning a model off does not delete its weights file. Compose mounts `../model-hub/.var/weights/helpdesk/llm` by default; override `MODEL_HUB_WEIGHTS_PATH` for another `HUB_DATA/weights/helpdesk/llm` directory.
 
 ## Run
 

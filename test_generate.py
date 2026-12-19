@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -100,6 +101,24 @@ class GenerationTest(unittest.IsolatedAsyncioTestCase):
             release.set()
         self.assertEqual((await asyncio.wait_for(second, 2))[0], "ok")
         self.assertTrue(second_entered.is_set())
+
+    def test_resolves_model_files_in_hub_weights_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "helpdesk-llm-model" / "model.gguf"
+            model.parent.mkdir()
+            model.touch()
+            with patch.object(app, "MODEL_DIR", str(root)):
+                self.assertEqual(app.resolve_model_path("model.gguf"), str(model))
+                self.assertEqual(app.resolve_model_path("../model.gguf"), str(model))
+                self.assertEqual(app.resolve_model_path("missing.gguf"), str(root / "missing.gguf"))
+            duplicate = root / "other-model" / "model.gguf"
+            duplicate.parent.mkdir()
+            duplicate.touch()
+            with patch.object(app, "MODEL_DIR", str(root)):
+                with self.assertRaises(HTTPException) as error:
+                    app.resolve_model_path("model.gguf")
+                self.assertEqual(error.exception.status_code, 400)
 
     def test_hmac_auth_still_checks_raw_body(self):
         body = b'{"prompt":"hello","diagnostics":true}'

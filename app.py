@@ -92,14 +92,29 @@ def verify_hmac(request: Request):
 
 
 def resolve_model_path(model_name: str) -> str:
-    """Resolve a model filename to a path confined within MODEL_DIR."""
+    """Resolve a model filename within MODEL_DIR, including Hub weights-store subdirectories."""
     safe_name = os.path.basename(model_name or "")
-    if not safe_name:
+    if not safe_name or safe_name in {".", ".."}:
         raise HTTPException(status_code=400, detail="Invalid model name")
-    path = os.path.abspath(os.path.join(MODEL_DIR, safe_name))
-    if os.path.commonpath([MODEL_DIR, path]) != MODEL_DIR:
+    root = os.path.abspath(MODEL_DIR)
+    direct = os.path.abspath(os.path.join(root, safe_name))
+    if os.path.commonpath([root, direct]) != root:
         raise HTTPException(status_code=400, detail="Invalid model name")
-    return path
+    if os.path.lexists(direct):
+        if os.path.islink(direct) or not os.path.isfile(direct):
+            raise HTTPException(status_code=400, detail="Invalid model name")
+        return direct
+    matches = []
+    if os.path.isdir(root):
+        for directory, subdirs, files in os.walk(root):
+            subdirs[:] = [name for name in subdirs if not name.startswith(".")]
+            if safe_name in files:
+                candidate = os.path.join(directory, safe_name)
+                if not os.path.islink(candidate) and os.path.isfile(candidate):
+                    matches.append(candidate)
+    if len(matches) > 1:
+        raise HTTPException(status_code=400, detail="Ambiguous model name")
+    return matches[0] if matches else direct
 
 
 @lru_cache(maxsize=MODEL_CACHE_SIZE)
@@ -217,7 +232,7 @@ async def cache_body(request: Request, call_next):
 @app.on_event("startup")
 def start_model_hub():
     # A model disabled in Model Hub leaves memory: drop the loaded models, the enabled ones reload on use.
-    model_hub.start(MODEL_DIR, _load_model_cached.cache_clear)
+    model_hub.start(_load_model_cached.cache_clear)
 
 
 @app.get("/health")
